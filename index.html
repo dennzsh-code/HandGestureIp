@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Gesture FX</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;background:#000;overflow:hidden;font:600 14px system-ui,sans-serif;color:#fff;-webkit-tap-highlight-color:transparent}
+#cv{position:fixed;inset:0;width:100%;height:100dvh;display:block}
+#cv.m{transform:scaleX(-1)}
+#v{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+#st{position:fixed;left:50%;transform:translateX(-50%);top:calc(env(safe-area-inset-top,0px) + 14px);max-width:92vw;padding:8px 16px;border-radius:20px;background:rgba(18,18,26,.55);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border:1px solid rgba(255,255,255,.14);text-align:center}
+#bar{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom,0px) + 14px);display:flex;gap:6px;padding:8px;border-radius:32px;background:rgba(18,18,26,.55);backdrop-filter:blur(18px) saturate(1.4);-webkit-backdrop-filter:blur(18px) saturate(1.4);border:1px solid rgba(255,255,255,.14)}
+#bar button{min-width:50px;height:50px;padding:0 10px;border:0;border-radius:25px;background:rgba(255,255,255,.08);color:#fff;font-size:20px;cursor:pointer;transition:transform .12s,background .2s}
+#bar button:active{transform:scale(.92)}
+#bar button.on{background:rgba(255,255,255,.3)}
+#bar button:focus-visible{outline:2px solid #00f5d4;outline-offset:2px}
+#bar i{width:1px;margin:6px 2px;background:rgba(255,255,255,.18)}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<video id="v" playsinline muted></video>
+<div id="st" role="status">Loading models…</div>
+<div id="bar">
+  <button data-g="disco" aria-label="Disco" title="Disco">🤘🏻</button>
+  <button data-g="fire" aria-label="Fireworks" title="Fireworks">👍👍</button>
+  <button data-g="storm" aria-label="Storm" title="Storm">👎👎</button>
+  <button data-g="heart" aria-label="Hearts" title="Hearts">🫶</button>
+  <i></i>
+  <button id="sw" aria-label="Switch camera" title="Switch camera">🔄</button>
+</div>
+
+<script type="module">
+import {FilesetResolver,HandLandmarker,ImageSegmenter} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs";
+
+const $=s=>document.querySelector(s),cv=$('#cv'),ctx=cv.getContext('2d'),vid=$('#v'),st=$('#st');
+const mkc=(w=1,h=1)=>Object.assign(document.createElement('canvas'),{width:w,height:h});
+const pc=mkc(),pcx=pc.getContext('2d'),sm=mkc(480,270),smx=sm.getContext('2d'),mc=mkc(),mcx=mc.getContext('2d');
+const HOLD=350,DUR=4500,R=Math.random;
+const FX={disco:{},fire:{},storm:{},heart:{}},btn={};
+for(const k in FX){Object.assign(FX[k],{a:0,end:0,act:false,on:false});btn[k]=$(`[data-g=${k}]`)}
+let W=0,H=0,u=1,K=1,OX=0,OY=0,VW=0,VH=0,facing='user',hl,seg,inv=false,maskOK=false,imgD=null;
+let hands=[],ax=0,ay=0,n=0,last=0,cand=null,since=0,fired=false;
+const msg=s=>{if(st.textContent!==s)st.textContent=s};
+
+/* ---------- canvas sizing: capped internal resolution keeps phones cool ---------- */
+function fit(){
+  const s=Math.min(Math.min(devicePixelRatio||1,1.5),1280/Math.max(innerWidth,innerHeight));
+  W=Math.round(innerWidth*s);H=Math.round(innerHeight*s);u=Math.max(W,H)/900;
+  if(cv.width!==W||cv.height!==H){cv.width=pc.width=W;cv.height=pc.height=H}
+  if(!ax){ax=W/2;ay=H*.6}
+}
+addEventListener('resize',fit);fit();
+
+/* ---------- camera + models ---------- */
+async function cam(){
+  vid.srcObject?.getTracks().forEach(t=>t.stop());
+  try{
+    vid.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing},width:{ideal:1280},height:{ideal:720}},audio:false});
+    await vid.play();cv.classList.toggle('m',facing==='user');return true;
+  }catch(e){msg('Camera unavailable. Allow access and open via HTTPS or localhost.');return false}
+}
+async function models(){
+  const B='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm',G='https://storage.googleapis.com/mediapipe-models/';
+  const fs=await FilesetResolver.forVisionTasks(B);
+  const make=async(C,o)=>{try{return await C.createFromOptions(fs,{...o,baseOptions:{...o.baseOptions,delegate:'GPU'}})}catch{return await C.createFromOptions(fs,o)}};
+  [hl,seg]=await Promise.all([
+    make(HandLandmarker,{baseOptions:{modelAssetPath:G+'hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},runningMode:'VIDEO',numHands:2}),
+    make(ImageSegmenter,{baseOptions:{modelAssetPath:G+'image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite'},runningMode:'VIDEO',outputConfidenceMasks:true,outputCategoryMask:false})
+  ]);
+}
+
+/* ---------- gesture classification (landmarks in video pixel space) ---------- */
+const D=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+const ext=(p,t,j)=>D(p[t],p[0])>D(p[j],p[0])*1.05;           // fingertip farther from wrist than its PIP joint
+const fing=p=>[ext(p,8,6),ext(p,12,10),ext(p,16,14),ext(p,20,18)];
+const horns=p=>{const f=fing(p);return f[0]&&f[3]&&!f[1]&&!f[2]&&p[8].y<p[5].y&&p[20].y<p[17].y};
+const thumb=(p,up)=>{const s=D(p[0],p[9]);if(fing(p).some(Boolean))return false;
+  return up?(p[4].y<p[0].y-.8*s&&p[4].y<p[5].y-.3*s):(p[4].y>p[0].y+.8*s&&p[4].y>p[17].y+.3*s)};
+const heart=(a,b)=>{const s=(D(a[0],a[9])+D(b[0],b[9]))/2;
+  return D(a[8],b[8])<.9*s&&D(a[4],b[4])<.9*s&&(a[4].y+b[4].y)/2>(a[8].y+b[8].y)/2+.4*s};
+function classify(h){                                          // two-hand checks first
+  if(h.length>1){const[a,b]=h;
+    if(thumb(a,1)&&thumb(b,1))return'fire';
+    if(thumb(a,0)&&thumb(b,0))return'storm';
+    if(heart(a,b))return'heart'}
+  return h.some(horns)?'disco':null;
+}
+const NM={disco:'🤘🏻 Disco',fire:'👍👍 Fireworks',storm:'👎👎 Storm',heart:'🫶 Hearts'};
+function trigger(g,now){FX[g].end=now+DUR;if(g==='storm')bolt.next=0}
+function gesture(g,now){                                       // 350ms hold debounce, fire once per hold
+  if(g!==cand){cand=g;since=now;fired=false}
+  if(g&&!fired&&now-since>=HOLD){fired=true;trigger(g,now)}
+  msg(!g?'Show a gesture':fired?NM[g]:NM[g]+' · hold…');
+}
+for(const k in btn)btn[k].onclick=()=>trigger(k,performance.now());
+$('#sw').onclick=async()=>{facing=facing==='user'?'environment':'user';await cam()};
+
+/* ---------- inference steps (alternate frames, on the 480px buffer) ---------- */
+function handStep(now){
+  smx.drawImage(vid,0,0,sm.width,sm.height);
+  try{hands=hl.detectForVideo(sm,now).landmarks.map(l=>l.map(p=>({x:p.x*VW,y:p.y*VH})))}catch{hands=[]}
+  gesture(classify(hands),now);
+  if(hands.length>1){const[a,b]=hands,m=[a[4],a[8],b[4],b[8]];
+    ax+=(OX+K*m.reduce((s,p)=>s+p.x,0)/4-ax)*.35;ay+=(OY+K*m.reduce((s,p)=>s+p.y,0)/4-ay)*.35}
+}
+function segStep(now){
+  smx.drawImage(vid,0,0,sm.width,sm.height);
+  try{
+    const ms=seg.segmentForVideo(sm,now).confidenceMasks;if(!ms||!ms.length)return;
+    const m=ms[ms.length-1],a=m.getAsFloat32Array(),w=m.width,h=m.height;
+    if(mc.width!==w||mc.height!==h){mc.width=w;mc.height=h;imgD=mcx.createImageData(w,h);imgD.data.fill(255)}
+    const S=(x,y)=>a[Math.floor(y*h)*w+Math.floor(x*w)];       // auto-detect mask polarity (person vs background)
+    const d=(S(.5,.7)+S(.5,.55)-S(.06,.06)-S(.94,.06))/2;if(d>.4)inv=false;else if(d<-.4)inv=true;
+    const px=imgD.data;
+    for(let i=0,c;i<a.length;i++){c=inv?1-a[i]:a[i];c=c<.3?0:c>.7?1:(c-.3)/.4;px[i*4+3]=c*c*(3-2*c)*255}
+    mcx.putImageData(imgD,0,0);maskOK=true;ms.forEach(x=>x.close())
+  }catch{}
+}
+
+/* ---------- Layer 2a: disco lasers + bokeh ---------- */
+const LC=['#00f5d4','#ff007f','#7b2cbf','#ffd166'];
+const bok=Array.from({length:22},()=>({x:R(),y:R(),r:.015+R()*.04,s:.01+R()*.03,h:R()*360}));
+function disco(t,a){
+  ctx.save();ctx.globalCompositeOperation='lighter';const n=7,L=H*1.5;
+  for(let i=0;i<n;i++){
+    const ox=W*(i+.5)/n,oy=-20,an=Math.sin(t*1.1+i*1.9)*.55+(i-(n-1)/2)*.1,c=LC[i%4],sp=.07+.03*Math.sin(t*2+i);
+    const ex=ox+Math.sin(an)*L,ey=oy+Math.cos(an)*L,g=ctx.createLinearGradient(ox,oy,ex,ey);
+    g.addColorStop(0,c+'cc');g.addColorStop(1,c+'00');
+    ctx.globalAlpha=a*.4;ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(ox,oy);
+    ctx.lineTo(ox+Math.sin(an-sp)*L,oy+Math.cos(an-sp)*L);ctx.lineTo(ox+Math.sin(an+sp)*L,oy+Math.cos(an+sp)*L);ctx.fill();
+    ctx.globalAlpha=a*.9;ctx.strokeStyle=g;ctx.lineWidth=2*u;ctx.beginPath();ctx.moveTo(ox,oy);ctx.lineTo(ex,ey);ctx.stroke();
+  }
+  ctx.globalAlpha=a*.3;
+  for(const b of bok){
+    ctx.fillStyle=`hsl(${(b.h+t*40)%360},100%,60%)`;ctx.beginPath();
+    ctx.arc((b.x+Math.sin(t*b.s*8+b.h)*.04)*W,(((b.y-t*b.s)%1)+1)%1*H,b.r*W,0,7);ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* ---------- Layer 2b: fireworks (rockets from behind the shoulders) ---------- */
+let rk=[],pt=[],flash=0,fh=0,nextR=0;
+function fireworks(t,a,dt,act){
+  if(act&&t>nextR&&rk.length<4){nextR=t+.35+R()*.5;const l=R()<.5;
+    rk.push({x:W*(l?.2+R()*.15:.65+R()*.15),y:H*.75,vx:(l?1:-1)*(20+R()*60)*u,vy:-(520+R()*320)*u,tr:[],h:R()*360})}
+  ctx.save();ctx.globalCompositeOperation='lighter';ctx.lineCap='round';
+  rk=rk.filter(r=>{
+    r.vy+=500*u*dt;r.x+=r.vx*dt;r.y+=r.vy*dt;r.tr.push([r.x,r.y]);if(r.tr.length>10)r.tr.shift();
+    ctx.strokeStyle=`hsla(${r.h},100%,75%,${a})`;ctx.lineWidth=2.5*u;ctx.beginPath();r.tr.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));ctx.stroke();
+    if(r.vy>-90*u){
+      if(pt.length<450)for(let i=0;i<38;i++){const an=R()*6.283,sp=Math.sqrt(R())*300*u;
+        pt.push({x:r.x,y:r.y,px:r.x,py:r.y,vx:Math.cos(an)*sp,vy:Math.sin(an)*sp,l:1,d:1/(1.1+R()*.8),h:r.h+R()*50-25})}
+      flash=1;fh=r.h;return false}
+    return true});
+  pt=pt.filter(p=>{
+    p.px=p.x;p.py=p.y;p.vx*=.985;p.vy=p.vy*.985+260*u*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.l-=dt*p.d;if(p.l<=0)return false;
+    ctx.strokeStyle=`hsla(${p.h},100%,${R()<.12?95:65}%,${Math.min(1,p.l*1.5)*a})`;ctx.lineWidth=2.2*u;
+    ctx.beginPath();ctx.moveTo(p.px,p.py);ctx.lineTo(p.x,p.y);ctx.stroke();return true});
+  flash=Math.max(0,flash-dt*2.5);
+  if(flash>0){ctx.globalAlpha=flash*.25*a;ctx.fillStyle=`hsl(${fh},100%,60%)`;ctx.fillRect(0,0,W,H)}
+  ctx.restore();
+}
+
+/* ---------- Layer 3: person cutout (feathered mask) + rim light ---------- */
+function cutout(now,d,f){
+  pcx.globalCompositeOperation='source-over';pcx.clearRect(0,0,W,H);pcx.drawImage(vid,OX,OY,VW*K,VH*K);
+  pcx.globalCompositeOperation='destination-in';
+  if('filter' in pcx)pcx.filter='blur(2px)';               // edge feather (upscaled mask is the fallback on iOS)
+  pcx.drawImage(mc,OX,OY,VW*K,VH*K);
+  if('filter' in pcx)pcx.filter='none';
+  pcx.globalCompositeOperation='source-over';
+  let rc='',ra=0;const c1=d*.9,c2=f*(.3+flash*.7),c3=bolt.fl;
+  if(c1>ra){ra=c1;rc=`hsla(${now/6%360},100%,60%,`}
+  if(c2>ra){ra=c2;rc='hsla(36,100%,62%,'}
+  if(c3>ra){ra=c3;rc='rgba(190,215,255,'}
+  if(ra>.04){ctx.shadowColor=rc+Math.min(1,ra)+')';ctx.shadowBlur=18*u}
+  ctx.drawImage(pc,0,0);ctx.shadowBlur=0;ctx.shadowColor='transparent';
+}
+
+/* ---------- Layer 4a: storm (grade, clouds, rain, branching lightning) ---------- */
+const rain=Array.from({length:150},()=>({x:R()*1.3-.1,y:R(),v:.9+R()*.8,l:.03+R()*.04}));
+const bolt={seg:[],t:0,fl:0,next:0};
+function mkb(x1,y1,x2,y2,d,w,o,dep){
+  if(d<4||dep>7){o.push([x1,y1,x2,y2,w]);return}
+  const mx=(x1+x2)/2+(R()-.5)*d,my=(y1+y2)/2+(R()-.5)*d*.4;
+  mkb(x1,y1,mx,my,d/2,w,o,dep+1);mkb(mx,my,x2,y2,d/2,w,o,dep+1);
+  if(dep>1&&dep<5&&R()<.18)mkb(mx,my,mx+(R()-.5)*W*.25,my+(y2-y1)*.35*R()+20,d/2,w*.5,o,dep+3);
+}
+function strike(){const x=W*(.15+R()*.7),s=[];mkb(x,0,x+(R()-.5)*W*.3,H*(.6+R()*.25),W*.18,3.5*u,s,0);bolt.seg=s;bolt.t=.4;bolt.fl=1}
+function storm(t,a,dt,act){
+  if(act&&t>bolt.next){strike();bolt.next=t+1+R()*1.8}
+  bolt.t=Math.max(0,bolt.t-dt);bolt.fl=Math.max(0,bolt.fl-dt*3.2);
+  ctx.save();
+  ctx.globalCompositeOperation='saturation';ctx.globalAlpha=.75*a;ctx.fillStyle='#808080';ctx.fillRect(0,0,W,H);
+  ctx.globalCompositeOperation='source-over';ctx.globalAlpha=a;ctx.fillStyle='rgba(18,34,64,.36)';ctx.fillRect(0,0,W,H);
+  let g=ctx.createLinearGradient(0,0,0,H*.34);g.addColorStop(0,'rgba(6,9,18,.95)');g.addColorStop(1,'rgba(6,9,18,0)');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H*.34);
+  for(let i=0;i<6;i++){const x=((i*.23+t*.012*(1+i%3*.4))%1.3-.15)*W,y=H*(.02+(i%2)*.04),r=H*.13;
+    g=ctx.createRadialGradient(x,y,0,x,y,r);g.addColorStop(0,'rgba(22,28,46,.85)');g.addColorStop(1,'rgba(22,28,46,0)');ctx.fillStyle=g;ctx.fillRect(x-r,y-r,r*2,r*2)}
+  ctx.strokeStyle='rgba(190,215,255,.5)';ctx.lineWidth=1.3*u;ctx.beginPath();
+  for(const r of rain){
+    r.y+=r.v*dt*1.6;r.x-=r.v*dt*.48*H/W;if(r.y>1.05){r.y=-.1;r.x=R()*1.3}if(r.x<-.1)r.x+=1.2;
+    const x=r.x*W,y=r.y*H,l=r.l*H;ctx.moveTo(x,y);ctx.lineTo(x-.3*l,y+l)}
+  ctx.stroke();
+  if(bolt.t>0){
+    const al=Math.min(1,bolt.t*3)*(.6+R()*.4);ctx.globalCompositeOperation='lighter';ctx.lineCap='round';ctx.globalAlpha=al*a;
+    ctx.strokeStyle='rgba(110,150,255,.4)';ctx.lineWidth=10*u;ctx.beginPath();
+    for(const s of bolt.seg){ctx.moveTo(s[0],s[1]);ctx.lineTo(s[2],s[3])}ctx.stroke();
+    ctx.strokeStyle='#fff';for(const s of bolt.seg){ctx.lineWidth=s[4];ctx.beginPath();ctx.moveTo(s[0],s[1]);ctx.lineTo(s[2],s[3]);ctx.stroke()}
+  }
+  ctx.globalCompositeOperation='source-over';ctx.globalAlpha=1;
+  if(bolt.fl>0){ctx.fillStyle=`rgba(205,225,255,${bolt.fl*.5*Math.min(1,a*2)})`;ctx.fillRect(0,0,W,H)}
+  ctx.restore();
+}
+
+/* ---------- Layer 4b: glossy floating hearts (pre-rendered sprites) ---------- */
+const spr=[['#ff2d55','#ff7a93'],['#ff5c8a','#ffb3c7']].map(([dk,lt])=>{
+  const c=mkc(128,128),x=c.getContext('2d'),r=44;x.translate(64,66);
+  const hp=()=>{x.beginPath();x.moveTo(0,r*.95);x.bezierCurveTo(-r*1.4,-r*.1,-r*.65,-r*1.05,0,-r*.4);x.bezierCurveTo(r*.65,-r*1.05,r*1.4,-r*.1,0,r*.95)};
+  x.shadowColor='rgba(120,0,30,.5)';x.shadowBlur=8;x.shadowOffsetY=3;hp();
+  const g=x.createRadialGradient(-r*.35,-r*.45,r*.1,0,0,r*1.2);g.addColorStop(0,lt);g.addColorStop(.55,dk);g.addColorStop(1,'#8a0a2a');
+  x.fillStyle=g;x.fill();x.shadowColor='transparent';x.save();hp();x.clip();
+  x.fillStyle='rgba(255,255,255,.55)';x.beginPath();x.ellipse(-r*.45,-r*.5,r*.28,r*.14,-.6,0,7);x.fill();x.restore();return c});
+let hs=[],nextH=0;
+function hearts(t,dt,act){
+  if(act&&t>nextH){nextH=t+.09;hs.push({x:ax+(R()-.5)*60*u,y:ay,vy:(90+R()*90)*u,ph:R()*6.28,sw:(14+R()*26)*u,sz:(40+R()*50)*u,life:2.4+R()*.8,age:0,i:R()<.55?0:1})}
+  hs=hs.filter(h=>{
+    h.age+=dt;if(h.age>h.life)return false;
+    const p=h.age/h.life,w=Math.sin(h.ph+h.age*2.6),sc=Math.min(1,.35+h.age*1.6);
+    ctx.save();ctx.translate(h.x+w*h.sw,h.y-h.vy*h.age);ctx.rotate(w*.25);
+    ctx.globalAlpha=Math.min(1,h.age*8)*(p>.65?1-(p-.65)/.35:1);
+    const d=h.sz*sc;ctx.drawImage(spr[h.i],-d/2,-d/2,d,d);ctx.restore();return true});
+}
+
+/* ---------- main loop ---------- */
+function frame(now){
+  requestAnimationFrame(frame);
+  if(vid.readyState<2||!vid.videoWidth)return;
+  const dt=Math.min(.05,(now-last)/1e3),t=now/1e3;last=now;n++;
+  VW=vid.videoWidth;VH=vid.videoHeight;K=Math.max(W/VW,H/VH);OX=(W-VW*K)/2;OY=(H-VH*K)/2;
+  const sh=Math.round(480*VH/VW);if(sm.height!==sh){sm.width=480;sm.height=sh}
+  for(const k in FX){const f=FX[k];f.act=now<f.end;f.a=Math.max(0,Math.min(1,f.a+(f.act?1:-1)*dt*2));
+    if((f.a>0)!==f.on){f.on=f.a>0;btn[k].classList.toggle('on',f.on)}}
+  const d=FX.disco.a,f=FX.fire.a,s=FX.storm.a,bg=d>0||f>0||s>0;
+  if(n%2===0){if(hl)handStep(now)}else if(seg&&bg)segStep(now);       // segmentation only runs while an effect needs it
+
+  ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';
+  ctx.drawImage(vid,OX,OY,VW*K,VH*K);                                  // L1 environment
+  const dim=1-(1-.68*d)*(1-.7*f)*(1-.25*s);
+  if(dim>.01){ctx.fillStyle=`rgba(${f>d?'0,4,18':'8,0,22'},${dim})`;ctx.fillRect(0,0,W,H)}
+  if(d>0)disco(t,d);                                                   // L2 behind person
+  if(f>0)fireworks(t,f,dt,FX.fire.act);else{rk=[];pt=[];flash=0}
+  if(maskOK&&(d>0||f>0||(s>0&&bolt.fl>.02)))cutout(now,d,f);           // L3 person + rim light
+  if(s>0)storm(t,s,dt,FX.storm.act);else{bolt.fl=bolt.t=0}             // L4 in front
+  hearts(t,dt,FX.heart.act);
+}
+
+(async()=>{
+  fit();
+  if(!await cam())return;
+  requestAnimationFrame(frame);
+  msg('Loading models…');
+  try{await models();msg('Show a gesture')}
+  catch(e){msg('Models failed to load. Check your connection and reload.');console.error(e)}
+})();
+</script>
+</body>
+</html>
